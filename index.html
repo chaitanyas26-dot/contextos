@@ -35,7 +35,8 @@ function countTokens(text) {
 function stem(w) { return w.replace(/(ations?|ation|ating|ate|ated|ing|ed|es|s|ly)$/, ''); }
 function words(s) { return (s.toLowerCase().match(/[a-z0-9]+/g) || []).filter(w => !STOP.has(w)).map(stem); }
 function splitSentences(text) {
-  return text.split(/(?<=[.!?])\s+|\n+/).map(s => s.trim()).filter(Boolean)
+  // Lookbehind-free split: mark sentence ends, then split (regex lookbehind breaks Safari < 16.4).
+  return text.replace(/([.!?])\s+/g, "$1\n").split(/\n+/).map(s => s.trim()).filter(Boolean)
     .map((t, i) => ({ id: "S" + (i + 1), text: t, tokens: countTokens(t), constraint: CONSTRAINT.test(t) }));
 }
 function relevance(sents, question) {
