@@ -1,0 +1,150 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ContextOS demo</title>
+<style>
+body{font:15px/1.45 system-ui,sans-serif;margin:0;padding:16px;max-width:900px;margin:auto;color:#1a1a1a;background:#faf8f4}
+h1{font-size:22px;margin:0 0 4px}.sub{color:#555;margin:0 0 14px}
+label{display:block;font-weight:600;margin:12px 0 4px}textarea,input,select{width:100%;box-sizing:border-box;font:inherit;padding:8px;border:1px solid #bbb;border-radius:8px;background:#fff}
+textarea{min-height:120px}.row{display:flex;gap:10px}.row>div{flex:1}
+button{font:inherit;padding:10px 16px;border:0;border-radius:8px;background:#1a1a1a;color:#fff;margin-top:12px}
+table{width:100%;border-collapse:collapse;margin-top:16px;background:#fff;font-size:14px}th,td{padding:7px 6px;border-bottom:1px solid #e5e0d8;text-align:right}th:first-child,td:first-child{text-align:left}
+tr.os td{background:#e8f3e8;font-weight:600}.tabs button{margin:8px 6px 0 0;background:#ddd;color:#111;padding:6px 10px}.tabs button.on{background:#1a1a1a;color:#fff}
+pre{white-space:pre-wrap;background:#fff;border:1px solid #ddd;border-radius:8px;padding:10px;font-size:13px}.note{font-size:13px;color:#555;margin-top:14px}.miss{color:#a33}
+</style></head><body>
+<h1>ContextOS demo</h1>
+<p class="sub">Compile a long context down to a token budget. Keep constraints and evidence pointers. Compare against full context, truncation, retrieval and compression. Runs fully in your browser.</p>
+<label>Sample</label><select id="sample"></select>
+<label>Context</label><textarea id="ctx"></textarea>
+<label>Question the model must answer</label><input id="q">
+<div class="row"><div><label>Budget: <span id="bv">30</span>% of full</label><input type="range" id="b" min="10" max="80" value="30"></div>
+<div><label>Price per 1M input tokens ($)</label><input id="p" type="number" value="3" step="0.1"></div></div>
+<label>Must-keep phrases (one per line, used to score each strategy)</label><textarea id="mk" style="min-height:80px"></textarea>
+<button id="run">Run comparison</button>
+<div id="res"></div>
+<p class="note">Token counts are an estimate (word and punctuation pieces), not a real tokenizer. Relevance is word overlap with light stemming, no embeddings, so it misses synonyms (for example "abroad" vs "international"). ContextOS here pins sentences with constraint words (must, never, within, only, minimum, expires...), drops near-duplicates, fills the rest by relevance, and tags each kept line with its source id like [S4]. "Must-keep hits" is only as good as the phrases you list.</p>
+<script>
+const STOP = new Set("a an the and or of to in on for with is are was were be been it its this that these those as at by from if then so but do does did can could should would will you your we our they their i me my he she his her not no".split(" "));
+const CONSTRAINT = /\b(must|never|only|cannot|can't|within|at least|at most|minimum|maximum|required|requires|unless|except|expire|expires|capped|waived|do not|do not count|may not|switched on)\b/i;
+
+function countTokens(text) {
+  // Approximate GPT-style count: words and punctuation are pieces, long words split every ~5 chars.
+  const parts = text.match(/[A-Za-z]+|\d+|[^\sA-Za-z\d]/g) || [];
+  let n = 0;
+  for (const p of parts) n += /^[A-Za-z]+$/.test(p) ? Math.max(1, Math.ceil(p.length / 5)) : (/^\d+$/.test(p) ? Math.ceil(p.length / 3) : 1);
+  return n;
+}
+function stem(w) { return w.replace(/(ations?|ation|ating|ate|ated|ing|ed|es|s|ly)$/, ''); }
+function words(s) { return (s.toLowerCase().match(/[a-z0-9]+/g) || []).filter(w => !STOP.has(w)).map(stem); }
+function splitSentences(text) {
+  return text.split(/(?<=[.!?])\s+|\n+/).map(s => s.trim()).filter(Boolean)
+    .map((t, i) => ({ id: "S" + (i + 1), text: t, tokens: countTokens(t), constraint: CONSTRAINT.test(t) }));
+}
+function relevance(sents, question) {
+  const q = new Set(words(question));
+  const df = {}; sents.forEach(s => new Set(words(s.text)).forEach(w => df[w] = (df[w] || 0) + 1));
+  const N = sents.length;
+  sents.forEach(s => {
+    const ws = words(s.text); let sc = 0;
+    new Set(ws).forEach(w => { if (q.has(w) && (df[w] || 0) < 0.3 * N) sc += Math.log(1 + (N - (df[w] || 0) + 0.5) / ((df[w] || 0) + 0.5)); });
+    s.rel = ws.length ? sc / Math.sqrt(ws.length) : 0;
+  });
+  return sents;
+}
+function render(sel, pointers) { return sel.map(s => (pointers ? "[" + s.id + "] " : "") + s.text).join("\n"); }
+function pickToBudget(order, budget) {
+  const chosen = []; let used = 0;
+  for (const s of order) if (used + s.tokens <= budget) { chosen.push(s); used += s.tokens; }
+  return chosen.sort((a, b) => parseInt(a.id.slice(1)) - parseInt(b.id.slice(1)));
+}
+function jaccard(a, b) { const A = new Set(words(a)), B = new Set(words(b)); let i = 0; A.forEach(w => B.has(w) && i++); return i / (A.size + B.size - i || 1); }
+
+function strategies(text, question, budgetPct) {
+  const sents = relevance(splitSentences(text), question);
+  const total = sents.reduce((a, s) => a + s.tokens, 0);
+  const budget = Math.floor(total * budgetPct / 100);
+  const out = {};
+  out.full = { label: "Full context", text: render(sents, false), kept: sents };
+  // truncation: first sentences that fit
+  out.truncation = { label: "Truncation", kept: pickToBudget(sents.slice(), budget) };
+  // retrieval: highest relevance only
+  out.retrieval = { label: "Retrieval (top relevance)", kept: pickToBudget(sents.slice().sort((a, b) => b.rel - a.rel), budget) };
+  // compression: drop stopwords everywhere, then truncate to budget
+  const squeezed = sents.map(s => ({ ...s, text: s.text.split(/\s+/).filter(w => !STOP.has(w.toLowerCase().replace(/\W/g, ""))).join(" ") }));
+  squeezed.forEach(s => s.tokens = countTokens(s.text));
+  out.compression = { label: "Compression (strip filler words)", kept: pickToBudget(squeezed, budget) };
+  // ContextOS: pin constraints, drop near-duplicates, fill by relevance, keep evidence pointers
+  const seen = []; const pinned = [];
+  sents.filter(s => s.constraint).sort((a, b) => b.rel - a.rel).forEach(s => {
+    if (!seen.some(t => jaccard(t.text, s.text) > 0.8)) { seen.push(s); pinned.push(s); }
+  });
+  let used = 0; const keep = [];
+  // constraints relevant to the question first, then other constraints, then non-constraint relevance
+  const rest = sents.filter(s => !pinned.includes(s) && !seen.some(t => jaccard(t.text, s.text) > 0.8)).sort((a, b) => b.rel - a.rel);
+  const order = pinned.filter(s => s.rel > 0).concat(rest.filter(s => s.rel > 0), pinned.filter(s => s.rel === 0));
+  for (const s of order) { const cost = s.tokens + 4; if (used + cost <= budget) { keep.push(s); used += cost; } }
+  out.contextos = { label: "ContextOS", kept: keep.sort((a, b) => parseInt(a.id.slice(1)) - parseInt(b.id.slice(1))), pointers: true };
+  for (const k of Object.keys(out)) {
+    const o = out[k]; if (!o.text) o.text = render(o.kept, o.pointers);
+    o.tokens = countTokens(o.text);
+    const lower = o.text.toLowerCase();
+    o.constraintsKept = sents.filter(s => s.constraint && (o.kept.some(x => x.id === s.id))).length;
+  }
+  return { out, sents, total, budget, constraintTotal: sents.filter(s => s.constraint).length };
+}
+function score(text, mustKeep) {
+  const m = mustKeep.map(s => s.trim().toLowerCase()).filter(Boolean);
+  const t = text.toLowerCase(); const hit = m.filter(x => t.includes(x));
+  return { hit: hit.length, total: m.length, missed: m.filter(x => !t.includes(x)) };
+}
+
+const SAMPLE_TEXT = `Welcome to the Orbit Rewards credit card servicing guide. This guide is reviewed every quarter by the cards team. Orbit Rewards cards are issued to salaried and self-employed customers across India.
+A new card must be activated within 30 days of dispatch, otherwise it is blocked for security reasons. Customers can activate through the mobile app, by SMS, or by calling the helpline.
+Activation requires a PIN to be set and the first transaction to be a PIN-verified one. Contactless transactions do not count towards activation.
+The joining fee of Rs 999 is reversed if the customer completes three transactions within 45 days of activation. The reversal is credited within 7 working days.
+Customers must never share the card PIN, CVV or OTP with anyone, including bank staff. Agents may not ask for these on any channel.
+Orbit Rewards is a brand that celebrates the joy of everyday spending. Our customers love the vibrant offers and the delightful partner network.
+The card offers 2 reward points per Rs 100 on retail spends and 5 points per Rs 100 on dining. Points expire after 24 months from the date of earning.
+Fuel transactions between Rs 400 and Rs 4,000 get a 1% fuel surcharge waiver, capped at Rs 250 per statement cycle.
+The annual fee is Rs 1,499 and is waived if yearly spends cross Rs 1,50,000. The waiver is evaluated on the card anniversary date.
+Our cards team sits in Mumbai and works on weekdays. The team celebrates a quarterly town hall where progress is shared.
+Interest is charged at 3.6% per month on revolving balances. No interest applies if the full statement amount is paid by the due date.
+The minimum amount due is 5% of the outstanding balance or Rs 200, whichever is higher. Paying only the minimum amount attracts interest on the remaining balance.
+A late payment fee of up to Rs 750 applies if the minimum amount due is not paid by the due date. The fee slab depends on the outstanding balance.
+Cash advances are charged 2.5% of the amount, subject to a minimum of Rs 500, and interest starts from the day of withdrawal.
+Customers can convert purchases above Rs 2,500 into EMI within 30 days of the transaction. A processing fee of 1% applies to each conversion.
+International transactions carry a 3.5% foreign currency markup. International usage must be switched on in the app before travel.
+Lost or stolen cards must be blocked immediately through the app or the helpline. A replacement card is issued within 5 working days at no charge.
+Disputes must be raised within 60 days of the statement date. The bank shares a provisional credit decision within 10 working days.
+The lounge benefit gives 2 domestic lounge visits per quarter. Visits are available only after a transaction of at least Rs 1 is made on the card in that quarter.
+The app also lets customers set spend limits, change the PIN, and download statements. The app is available on Android and iOS.
+Retention offers, such as fee waivers, may be extended only after verifying the customer identity and only once per card anniversary.
+Feedback from customers is collected after every call. Our NPS score has improved over the last few quarters.
+Customers should be advised to keep their mobile number updated, because OTPs are sent only to the registered number.`;
+const SAMPLES=[
+["Activation and joining fee","Customer got a new card. How do they activate it and avoid the joining fee?","30 days\nPIN-verified\nContactless\n999\n45 days"],
+["International and lounge","Customer is travelling abroad and wants to use lounge and card internationally. What should I tell them?","switched on\n3.5%\n2 domestic lounge\nat least Rs 1\nquarter"],
+["Dispute and late fee","Customer wants to dispute a charge and asks about the fee on late payment.","60 days\n10 working days\n750\ndue date"]];
+const $=id=>document.getElementById(id);
+SAMPLES.forEach((s,i)=>{const o=document.createElement('option');o.value=i;o.textContent=s[0];$('sample').appendChild(o)});
+function load(i){$('ctx').value=SAMPLE_TEXT;$('q').value=SAMPLES[i][1];$('mk').value=SAMPLES[i][2]}
+$('sample').onchange=e=>{load(e.target.value);run()};
+$('b').oninput=()=>{$('bv').textContent=$('b').value};
+let last=null;
+function esc(s){return s.replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]))}
+function run(){
+  const r=strategies($('ctx').value,$('q').value,+$('b').value);last=r;
+  const mk=$('mk').value.split('\n').filter(x=>x.trim());const price=+$('p').value;const full=r.out.full.tokens;
+  let h='<table><tr><th>Strategy</th><th>Tokens</th><th>Saved</th><th>Cost/1k calls</th><th>Must-keep hits</th></tr>';
+  for(const k of ['full','truncation','retrieval','compression','contextos']){const o=r.out[k];const s=score(o.text,mk);
+    h+=`<tr class="${k=='contextos'?'os':''}"><td>${o.label}</td><td>${o.tokens}</td><td>${Math.round(100*(1-o.tokens/full))}%</td><td>$${(o.tokens*1000*price/1e6).toFixed(2)}</td><td>${mk.length?s.hit+'/'+s.total:'-'}</td></tr>`}
+  h+='</table><div class="tabs">';
+  for(const k of ['contextos','truncation','retrieval','compression','full'])h+=`<button data-k="${k}">${r.out[k].label}</button>`;
+  h+='</div><div id="view"></div>';$('res').innerHTML=h;
+  document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>show(b.dataset.k));show('contextos');
+}
+function show(k){
+  document.querySelectorAll('.tabs button').forEach(b=>b.classList.toggle('on',b.dataset.k==k));
+  const o=last.out[k];const mk=$('mk').value.split('\n').filter(x=>x.trim());const s=score(o.text,mk);
+  $('view').innerHTML=(s.missed.length?`<div class="miss">Missing from this output: ${s.missed.map(esc).join(', ')}</div>`:'')+`<pre>${esc(o.text)}</pre>`;
+}
+$('run').onclick=run;load(0);run();
+</script></body></html>
